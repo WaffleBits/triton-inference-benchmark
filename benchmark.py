@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import codecs
+import hashlib
 import json
 import math
 import os
@@ -133,6 +135,39 @@ from bench_core.runner import (  # noqa: F401
 )
 
 
+MAX_EXPECTED_OUTPUT_FILE_BYTES = 10 * 1024 * 1024
+
+
+def digest_expected_output_file(path: str) -> tuple[str, int]:
+    """Hash a bounded UTF-8 reference without retaining or logging its contents."""
+    digest = hashlib.sha256()
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    byte_count = 0
+    try:
+        if not os.path.isfile(path):
+            raise ValueError
+        with open(path, "rb") as expected_file:
+            while True:
+                chunk = expected_file.read(64 * 1024)
+                if not chunk:
+                    break
+                byte_count += len(chunk)
+                if byte_count > MAX_EXPECTED_OUTPUT_FILE_BYTES:
+                    raise ValueError
+                decoder.decode(chunk)
+                digest.update(chunk)
+            decoder.decode(b"", final=True)
+    except UnicodeDecodeError as exc:
+        raise ValueError("expected output file must contain valid UTF-8") from exc
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            "expected output must be a readable regular file no larger than 10 MiB"
+        ) from exc
+    if byte_count == 0:
+        raise ValueError("expected output file must not be empty")
+    return digest.hexdigest(), byte_count
+
+
 def build_client(config: BenchmarkConfig) -> InferenceClient:
     if config.mode == "mock":
         return MockInferenceClient(seed=config.seed)
@@ -157,6 +192,7 @@ def build_client(config: BenchmarkConfig) -> InferenceClient:
                 else None
             ),
             propagate_trace_context=config.propagate_trace_context,
+            expected_output_sha256=config.openai_expected_output_sha256,
         )
     raise ValueError(f"Unsupported mode: {config.mode}")
 
@@ -277,6 +313,21 @@ def parse_args() -> CliOptions:
         "--openai-api-key-env",
         default="",
         help="Optional environment variable containing a bearer token.",
+    )
+    parser.add_argument(
+        "--openai-expected-output-file",
+        help=(
+            "Optional local UTF-8 response reference for exact streaming-output "
+            "comparison; its contents and path are not written to artifacts."
+        ),
+    )
+    parser.add_argument(
+        "--fail-on-output-mismatch",
+        action="store_true",
+        help=(
+            "Exit with status 9 unless every measured OpenAI response exactly "
+            "matches --openai-expected-output-file."
+        ),
     )
     parser.add_argument(
         "--workload-profile",
@@ -536,6 +587,19 @@ def parse_args() -> CliOptions:
     )
     args = parser.parse_args()
     telemetry_urls = tuple(args.telemetry_url)
+    expected_output_sha256: str | None = None
+    expected_output_bytes = 0
+    if args.fail_on_output_mismatch and not args.openai_expected_output_file:
+        parser.error("--fail-on-output-mismatch requires --openai-expected-output-file")
+    if args.openai_expected_output_file:
+        if args.mode != "openai":
+            parser.error("--openai-expected-output-file requires --mode openai")
+        try:
+            expected_output_sha256, expected_output_bytes = digest_expected_output_file(
+                args.openai_expected_output_file
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.warmup_requests < 0:
         parser.error("--warmup-requests must be zero or greater")
     if args.request_rate_rps < 0:
@@ -871,6 +935,8 @@ def parse_args() -> CliOptions:
             openai_max_tokens=openai_max_tokens,
             openai_timeout_seconds=args.openai_timeout_seconds,
             openai_api_key_env=args.openai_api_key_env,
+            openai_expected_output_sha256=expected_output_sha256,
+            openai_expected_output_bytes=expected_output_bytes,
         ),
         coordination=coordination,
         cost_model_config=CostModelConfig(
@@ -923,6 +989,7 @@ def parse_args() -> CliOptions:
         fail_on_retry_gate=args.fail_on_retry_gate,
         fail_on_request_path_gap=args.fail_on_request_path_gap,
         fail_on_service_lifecycle_gap=args.fail_on_service_lifecycle_gap,
+        fail_on_output_mismatch=args.fail_on_output_mismatch,
     )
 
 
@@ -1080,6 +1147,17 @@ def main() -> None:
         and exit_code == 0
     ):
         exit_code = 8
+
+    output_validation = metrics.get("output_validation")
+    if (
+        options.fail_on_output_mismatch
+        and (
+            not isinstance(output_validation, dict)
+            or output_validation.get("passed") is not True
+        )
+        and exit_code == 0
+    ):
+        exit_code = 9
 
     if exit_code:
         raise SystemExit(exit_code)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import secrets
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -154,6 +154,8 @@ class BenchmarkConfig:
     openai_max_tokens: int = 128
     openai_timeout_seconds: float = 60.0
     openai_api_key_env: str = ""
+    openai_expected_output_sha256: str | None = field(default=None, repr=False)
+    openai_expected_output_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -288,6 +290,7 @@ class CliOptions:
     fail_on_retry_gate: bool = False
     fail_on_request_path_gap: bool = False
     fail_on_service_lifecycle_gap: bool = False
+    fail_on_output_mismatch: bool = False
 
 
 @dataclass(frozen=True)
@@ -299,6 +302,7 @@ class StreamingInferenceObservation:
     output_bytes: int
     response_trace_context: str | None = None
     invalid_reported_output_tokens: bool = False
+    expected_output_matches: bool | None = None
 
 
 @dataclass(frozen=True)

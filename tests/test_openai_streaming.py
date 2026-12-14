@@ -1,9 +1,12 @@
+import hashlib
 import json
 import os
+import tempfile
 import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from unittest.mock import patch
 
 from benchmark import (
@@ -102,6 +105,170 @@ class OpenAIStreamingClientTest(unittest.TestCase):
         self.assertEqual(options.config.openai_max_tokens, 32)
         self.assertEqual(options.config.openai_timeout_seconds, 9.0)
         self.assertEqual(options.config.openai_api_key_env, "TEST_LLM_KEY")
+
+    def test_expected_output_file_is_hashed_without_retaining_its_path(self) -> None:
+        expected = b"private expected response"
+        with tempfile.TemporaryDirectory() as directory:
+            expected_path = Path(directory) / "private-reference.txt"
+            expected_path.write_bytes(expected)
+            argv = [
+                "benchmark.py",
+                "--mode",
+                "openai",
+                "--openai-expected-output-file",
+                str(expected_path),
+                "--fail-on-output-mismatch",
+            ]
+            with patch("sys.argv", argv):
+                options = parse_args()
+
+        self.assertEqual(
+            options.config.openai_expected_output_sha256,
+            hashlib.sha256(expected).hexdigest(),
+        )
+        self.assertEqual(options.config.openai_expected_output_bytes, len(expected))
+        self.assertTrue(options.fail_on_output_mismatch)
+        self.assertNotIn(str(expected_path), repr(options.config))
+
+    def test_expected_output_file_rejects_invalid_utf8(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            expected_path = Path(directory) / "invalid-reference.txt"
+            expected_path.write_bytes(b"\xff")
+            argv = [
+                "benchmark.py",
+                "--mode",
+                "openai",
+                "--openai-expected-output-file",
+                str(expected_path),
+            ]
+            with patch("sys.argv", argv):
+                with self.assertRaises(SystemExit) as raised:
+                    parse_args()
+        self.assertEqual(raised.exception.code, 2)
+
+    def test_output_mismatch_gate_requires_an_expected_output_file(self) -> None:
+        with patch("sys.argv", ["benchmark.py", "--fail-on-output-mismatch"]):
+            with self.assertRaises(SystemExit) as raised:
+                parse_args()
+        self.assertEqual(raised.exception.code, 2)
+
+    def test_expected_output_file_requires_openai_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            expected_path = Path(directory) / "reference.txt"
+            expected_path.write_bytes(b"expected")
+            argv = [
+                "benchmark.py",
+                "--openai-expected-output-file",
+                str(expected_path),
+            ]
+            with patch("sys.argv", argv):
+                with self.assertRaises(SystemExit) as raised:
+                    parse_args()
+        self.assertEqual(raised.exception.code, 2)
+
+    def test_streaming_client_compares_concatenated_response_bytes(self) -> None:
+        expected = b"known answer"
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:  # noqa: N802 - stdlib handler API
+                length = int(self.headers["Content-Length"])
+                self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b'data: {"choices":[{"text":"known "}]}\n\n')
+                self.wfile.write(b'data: {"choices":[{"text":"answer"}]}\n\n')
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = OpenAICompatibleStreamingClient(
+                server_url=f"http://127.0.0.1:{server.server_port}",
+                model_name="review-model",
+                prompt="synthetic prompt",
+                max_tokens=8,
+                timeout_seconds=5.0,
+                expected_output_sha256=hashlib.sha256(expected).hexdigest(),
+            )
+            observation = client.infer()
+            unvalidated_client = OpenAICompatibleStreamingClient(
+                server_url=f"http://127.0.0.1:{server.server_port}",
+                model_name="review-model",
+                prompt="synthetic prompt",
+                max_tokens=8,
+                timeout_seconds=5.0,
+            )
+            unvalidated_observation = unvalidated_client.infer()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+        self.assertTrue(observation.expected_output_matches)
+        self.assertIsNone(unvalidated_observation.expected_output_matches)
+        self.assertNotIn(expected.decode(), repr(observation))
+
+    def test_summary_reports_only_output_validation_counts(self) -> None:
+        expected = "private expected response"
+        expected_digest = hashlib.sha256(expected.encode()).hexdigest()
+        metrics = summarize_results(
+            [
+                InferenceResult(
+                    ok=True,
+                    latency_ms=1.0,
+                    streaming=StreamingInferenceObservation(
+                        1.0, 0.0, 1, 1, len(expected), expected_output_matches=True
+                    ),
+                ),
+                InferenceResult(
+                    ok=True,
+                    latency_ms=2.0,
+                    streaming=StreamingInferenceObservation(
+                        2.0, 0.0, 1, 1, 8, expected_output_matches=False
+                    ),
+                ),
+                InferenceResult(ok=False, latency_ms=3.0, error="fixture failure"),
+            ],
+            duration_seconds=1.0,
+            config=BenchmarkConfig(
+                mode="openai",
+                openai_prompt="private prompt material",
+                openai_expected_output_sha256=expected_digest,
+                openai_expected_output_bytes=len(expected.encode()),
+            ),
+        )
+
+        validation = metrics["output_validation"]
+        self.assertEqual(validation["expected_output_bytes"], len(expected.encode()))
+        self.assertEqual(validation["compared_responses"], 2)
+        self.assertEqual(validation["matching_responses"], 1)
+        self.assertEqual(validation["mismatching_responses"], 1)
+        self.assertEqual(validation["missing_responses"], 1)
+        self.assertFalse(validation["passed"])
+        prometheus = format_prometheus_metrics(metrics)
+        serialized = json.dumps(metrics) + prometheus
+        self.assertIn(
+            "# TYPE triton_benchmark_output_validation_request_count gauge",
+            prometheus,
+        )
+        self.assertIn(
+            "triton_benchmark_output_validation_mismatching_response_count{",
+            prometheus,
+        )
+        self.assertNotIn(
+            "triton_benchmark_output_validation_mismatches_total",
+            prometheus,
+        )
+        self.assertNotIn(expected, serialized)
+        self.assertNotIn(expected_digest, serialized)
+        self.assertNotIn("private prompt material", serialized)
+        self.assertNotIn("openai_expected_output_sha256", serialized)
 
     def test_retry_layer_preserves_streaming_observation(self) -> None:
         expected = StreamingInferenceObservation(

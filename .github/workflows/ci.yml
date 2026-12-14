@@ -38,6 +38,9 @@ jobs:
       - name: Run malformed streaming-usage CLI fixture
         run: python tests/run_streaming_usage_validation_fixture.py
 
+      - name: Run OpenAI output-validation CLI fixture
+        run: python tests/run_openai_output_validation_fixture.py
+
       - name: Run traced OpenAI-compatible fixture benchmark
         shell: bash
         run: |

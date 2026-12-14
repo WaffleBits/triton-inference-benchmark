@@ -693,6 +693,27 @@ measured throughput.
 The default prompt is synthetic; do not put production prompts, outputs,
 endpoint credentials, or private URLs in committed artifacts.
 
+For a deterministic workload, supply a local UTF-8 reference to compare the
+concatenated streamed text against it:
+
+```bash
+python benchmark.py \
+  --mode openai \
+  --server-url http://localhost:8000/v1 \
+  --model-name local-model \
+  --openai-expected-output-file expected.txt \
+  --fail-on-output-mismatch
+```
+
+The benchmark hashes the reference file before the run and compares each
+completed response in memory. The reference must be valid UTF-8 and no larger
+than 10 MiB; trailing newlines are significant. JSON and Prometheus retain the
+reference byte count, response counts, and pass/fail result, but not the
+reference path, its digest, prompt text, or response text. The gate exits with
+status 9 if any measured response is missing or differs byte-for-byte. This is
+exact fixture comparison, not semantic quality evaluation; use it only when
+exact output is expected.
+
 `--propagate-trace-context` adds a fresh sampled W3C `traceparent` to every
 physical HTTP attempt, including retries, in `openai` and `triton` modes. The
 flag is off by default and is rejected in mock mode. The generated trace ID,
