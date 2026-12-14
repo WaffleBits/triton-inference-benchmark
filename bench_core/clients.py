@@ -230,6 +230,7 @@ class OpenAICompatibleStreamingClient:
         timeout_seconds: float,
         api_key: str | None = None,
         propagate_trace_context: bool = False,
+        expected_output_sha256: str | None = None,
     ) -> None:
         self.endpoint_url = normalize_openai_completions_url(server_url)
         self.model_name = model_name
@@ -238,6 +239,7 @@ class OpenAICompatibleStreamingClient:
         self.timeout_seconds = timeout_seconds
         self.api_key = api_key
         self.propagate_trace_context = propagate_trace_context
+        self.expected_output_sha256 = expected_output_sha256
 
     def infer(self) -> StreamingInferenceObservation:
         payload = json.dumps(
@@ -278,6 +280,9 @@ class OpenAICompatibleStreamingClient:
         reported_output_tokens: int | None = None
         invalid_reported_output_tokens = False
         output_bytes = 0
+        output_hasher = (
+            hashlib.sha256() if self.expected_output_sha256 is not None else None
+        )
 
         response_trace_context: str | None = None
         with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
@@ -327,7 +332,10 @@ class OpenAICompatibleStreamingClient:
                     inter_chunk_gaps_ms.append((now - previous_chunk_at) * 1000)
                 previous_chunk_at = now
                 observed_output_chunks += 1
-                output_bytes += len(text.encode("utf-8"))
+                text_bytes = text.encode("utf-8")
+                output_bytes += len(text_bytes)
+                if output_hasher is not None:
+                    output_hasher.update(text_bytes)
 
         if first_chunk_at is None:
             raise RuntimeError("stream completed without a non-empty text event")
@@ -342,4 +350,9 @@ class OpenAICompatibleStreamingClient:
             output_bytes=output_bytes,
             response_trace_context=response_trace_context,
             invalid_reported_output_tokens=invalid_reported_output_tokens,
+            expected_output_matches=(
+                output_hasher.hexdigest() == self.expected_output_sha256
+                if output_hasher is not None
+                else None
+            ),
         )

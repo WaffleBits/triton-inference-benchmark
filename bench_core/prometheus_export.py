@@ -740,6 +740,45 @@ def format_prometheus_metrics(metrics: dict[str, object]) -> str:
                 ]
             )
 
+    output_validation = typed_metrics.get("output_validation")
+    if isinstance(output_validation, dict):
+        output_validation_specs = (
+            ("expected_output_bytes", "triton_benchmark_expected_output_bytes"),
+            ("request_count", "triton_benchmark_output_validation_request_count"),
+            (
+                "compared_responses",
+                "triton_benchmark_output_validation_compared_response_count",
+            ),
+            (
+                "matching_responses",
+                "triton_benchmark_output_validation_matching_response_count",
+            ),
+            (
+                "mismatching_responses",
+                "triton_benchmark_output_validation_mismatching_response_count",
+            ),
+            (
+                "missing_responses",
+                "triton_benchmark_output_validation_missing_response_count",
+            ),
+            ("passed", "triton_benchmark_output_validation_passed"),
+        )
+        for source_key, metric_name in output_validation_specs:
+            value = output_validation.get(source_key)
+            if isinstance(value, bool):
+                numeric_value = int(value)
+            elif isinstance(value, (int, float)):
+                numeric_value = value
+            else:
+                continue
+            lines.extend(
+                [
+                    f"# HELP {metric_name} Exact OpenAI-compatible streaming response validation result.",
+                    f"# TYPE {metric_name} gauge",
+                    f"{metric_name}{{{labels}}} {numeric_value:g}",
+                ]
+            )
+
     batch_invariance = typed_metrics.get("batch_invariance")
     if isinstance(batch_invariance, dict):
         batch_specs = [

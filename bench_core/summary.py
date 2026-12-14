@@ -95,6 +95,8 @@ def summarize_results(
     total = len(results)
     persisted_config = asdict(config)
     prompt = str(persisted_config.pop("openai_prompt", ""))
+    persisted_config.pop("openai_expected_output_sha256", None)
+    persisted_config.pop("openai_expected_output_bytes", None)
     persisted_config["openai_prompt_bytes"] = len(prompt.encode("utf-8"))
     persisted_config["openai_prompt_sha256"] = hashlib.sha256(
         prompt.encode("utf-8")
@@ -238,6 +240,38 @@ def summarize_results(
                     "accelerator attribution."
                 ),
             }
+
+    if config.openai_expected_output_sha256 is not None:
+        comparisons = [
+            result.streaming.expected_output_matches
+            for result in results
+            if result.ok
+            and result.streaming is not None
+            and result.streaming.expected_output_matches is not None
+        ]
+        matching_responses = sum(value is True for value in comparisons)
+        mismatching_responses = sum(value is False for value in comparisons)
+        missing_responses = total - len(comparisons)
+        summary["output_validation"] = {
+            "comparison": "sha256_exact_utf8_response",
+            "expected_output_bytes": config.openai_expected_output_bytes,
+            "request_count": total,
+            "compared_responses": len(comparisons),
+            "matching_responses": matching_responses,
+            "mismatching_responses": mismatching_responses,
+            "missing_responses": missing_responses,
+            "passed": (
+                total > 0
+                and missing_responses == 0
+                and mismatching_responses == 0
+            ),
+            "scope": (
+                "Exact concatenated UTF-8 response bytes compared with a local "
+                "operator-supplied reference; this is not semantic evaluation."
+            ),
+            "response_content_persisted": False,
+            "digests_persisted": False,
+        }
 
     return summary
 
